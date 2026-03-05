@@ -1,15 +1,24 @@
 require("dotenv").config();
 
 const TelegramBot = require("node-telegram-bot-api");
+const { execSync } = require("child_process");
 const https = require("https");
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+const MODEL = process.env.MODEL || "anthropic/claude-haiku-4-5-20251001";
 const ADMIN_IDS = (process.env.ADMIN_IDS || "")
   .split(",")
   .map((id) => id.trim())
   .filter(Boolean)
   .map(Number);
+
+let COMMIT_HASH;
+try {
+  COMMIT_HASH = execSync("git rev-parse --short HEAD", { encoding: "utf-8" }).trim();
+} catch {
+  COMMIT_HASH = "unknown";
+}
 
 const DEFAULT_SYSTEM_PROMPT =
   "You are a helpful support assistant. Answer concisely and clearly.";
@@ -20,6 +29,14 @@ let systemPrompt = DEFAULT_SYSTEM_PROMPT;
 const editingSessions = new Map();
 
 const bot = new TelegramBot(BOT_TOKEN, { polling: true });
+
+// ── /start — show commit hash ───────────────────────────────────────
+
+bot.onText(/\/start/, async (msg) => {
+  await bot.sendMessage(msg.chat.id, `Deployed commit: <code>${COMMIT_HASH}</code>`, {
+    parse_mode: "HTML",
+  });
+});
 
 // ── /command — view & edit system prompt ────────────────────────────
 
@@ -111,14 +128,11 @@ bot.on("message", async (msg) => {
     return;
   }
 
-  // Only process forwarded messages
-  if (!msg.forward_origin) return;
-
-  const forwardedText = msg.text || msg.caption || "";
-  if (!forwardedText) return;
+  const text = msg.text || msg.caption || "";
+  if (!text) return;
 
   try {
-    const reply = await callHaiku(forwardedText);
+    const reply = await callModel(text);
     await bot.sendMessage(chatId, reply, {
       reply_to_message_id: msg.message_id,
     });
@@ -130,12 +144,12 @@ bot.on("message", async (msg) => {
   }
 });
 
-// ── OpenRouter (Haiku) ──────────────────────────────────────────────
+// ── OpenRouter ──────────────────────────────────────────────────────
 
-function callHaiku(userMessage) {
+function callModel(userMessage) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({
-      model: "anthropic/claude-haiku-4-5-20251001",
+      model: MODEL,
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userMessage },
