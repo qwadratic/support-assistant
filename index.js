@@ -1,5 +1,7 @@
 require("dotenv").config();
 
+const fs = require("fs");
+const path = require("path");
 const TelegramBot = require("node-telegram-bot-api");
 const { execSync } = require("child_process");
 const https = require("https");
@@ -15,9 +17,18 @@ const ADMIN_IDS = (process.env.ADMIN_IDS || "")
 
 let COMMIT_HASH;
 try {
-  COMMIT_HASH = execSync("git rev-parse --short HEAD", { encoding: "utf-8" }).trim();
+  COMMIT_HASH = execSync("git rev-parse --short HEAD", {
+    encoding: "utf-8",
+  }).trim();
 } catch {
   COMMIT_HASH = "unknown";
+}
+
+let GUIDE;
+try {
+  GUIDE = fs.readFileSync(path.join(__dirname, "GUIDE.md"), "utf-8");
+} catch {
+  GUIDE = "No guide available.";
 }
 
 const DEFAULT_SYSTEM_PROMPT =
@@ -28,27 +39,29 @@ let systemPrompt = DEFAULT_SYSTEM_PROMPT;
 // Track users currently editing the prompt: chatId -> { messageId }
 const editingSessions = new Map();
 
+// Track chats currently processing a request (mutex)
+const processing = new Set();
+
 const bot = new TelegramBot(BOT_TOKEN, { polling: true });
 
-// ── /start — show commit hash ───────────────────────────────────────
+// ── /start — show guide and commit hash ─────────────────────────────
 
-bot.onText(/\/start/, async (msg) => {
-  await bot.sendMessage(msg.chat.id, `Deployed commit: <code>${COMMIT_HASH}</code>`, {
-    parse_mode: "HTML",
-  });
+bot.onText(/\/start$/, async (msg) => {
+  const text = `${GUIDE}\n\n_Deployed commit:_ \`${COMMIT_HASH}\``;
+  await bot.sendMessage(msg.chat.id, text, { parse_mode: "Markdown" });
 });
 
-// ── /command — view & edit system prompt ────────────────────────────
+// ── /p — view & edit system prompt ──────────────────────────────────
 
-bot.onText(/\/command/, async (msg) => {
+bot.onText(/\/p$/, async (msg) => {
   const chatId = msg.chat.id;
   if (!isAdmin(msg.from.id)) return;
 
   await bot.sendMessage(
     chatId,
-    `<b>Current system prompt:</b>\n<pre>${escapeHtml(systemPrompt)}</pre>`,
+    `*Current system prompt:*\n\`\`\`\n${systemPrompt}\n\`\`\``,
     {
-      parse_mode: "HTML",
+      parse_mode: "Markdown",
       reply_markup: {
         inline_keyboard: [
           [{ text: "Edit system prompt", callback_data: "edit_prompt" }],
@@ -70,11 +83,11 @@ bot.on("callback_query", async (query) => {
     editingSessions.set(chatId, { messageId });
 
     await bot.editMessageText(
-      `<b>Current system prompt:</b>\n<pre>${escapeHtml(systemPrompt)}</pre>\n\nSend a message with the new system prompt.`,
+      `*Current system prompt:*\n\`\`\`\n${systemPrompt}\n\`\`\`\n\nSend a message with the new system prompt.`,
       {
         chat_id: chatId,
         message_id: messageId,
-        parse_mode: "HTML",
+        parse_mode: "Markdown",
         reply_markup: {
           inline_keyboard: [
             [{ text: "Cancel editing", callback_data: "cancel_edit" }],
@@ -89,11 +102,11 @@ bot.on("callback_query", async (query) => {
     editingSessions.delete(chatId);
 
     await bot.editMessageText(
-      `<b>Current system prompt:</b>\n<pre>${escapeHtml(systemPrompt)}</pre>`,
+      `*Current system prompt:*\n\`\`\`\n${systemPrompt}\n\`\`\``,
       {
         chat_id: chatId,
         message_id: messageId,
-        parse_mode: "HTML",
+        parse_mode: "Markdown",
       }
     );
     await bot.answerCallbackQuery(query.id, { text: "Editing cancelled" });
@@ -103,14 +116,14 @@ bot.on("callback_query", async (query) => {
 // ── message handler ─────────────────────────────────────────────────
 
 bot.on("message", async (msg) => {
-  if (msg.text && msg.text.startsWith("/")) return; // skip commands
+  if (msg.text && msg.text.startsWith("/")) return;
 
   const chatId = msg.chat.id;
   const userId = msg.from.id;
 
   if (!isAdmin(userId)) return;
 
-  // If user is in an editing session, treat this message as the new prompt
+  // Handle editing session (not subject to processing mutex)
   if (editingSessions.has(chatId)) {
     const { messageId } = editingSessions.get(chatId);
     const oldPrompt = systemPrompt;
@@ -118,22 +131,29 @@ bot.on("message", async (msg) => {
     editingSessions.delete(chatId);
 
     await bot.editMessageText(
-      `<b>Before:</b>\n<pre>${escapeHtml(oldPrompt)}</pre>\n\n<b>After:</b>\n<pre>${escapeHtml(systemPrompt)}</pre>`,
+      `*Before:*\n\`\`\`\n${oldPrompt}\n\`\`\`\n\n*After:*\n\`\`\`\n${systemPrompt}\n\`\`\``,
       {
         chat_id: chatId,
         message_id: messageId,
-        parse_mode: "HTML",
+        parse_mode: "Markdown",
       }
     );
     return;
   }
 
+  // Mutex: ignore if this chat is already processing
+  if (processing.has(chatId)) return;
+
   const text = msg.text || msg.caption || "";
   if (!text) return;
 
+  processing.add(chatId);
   try {
-    const reply = await callModel(text);
+    // Build conversation chain from reply thread
+    const messages = await buildMessageChain(msg);
+    const reply = await callModel(messages);
     await bot.sendMessage(chatId, reply, {
+      parse_mode: "Markdown",
       reply_to_message_id: msg.message_id,
     });
   } catch (err) {
@@ -141,18 +161,43 @@ bot.on("message", async (msg) => {
     await bot.sendMessage(chatId, "Error generating response. Check logs.", {
       reply_to_message_id: msg.message_id,
     });
+  } finally {
+    processing.delete(chatId);
   }
 });
 
+// ── conversation chain ──────────────────────────────────────────────
+
+async function buildMessageChain(msg) {
+  const chain = [];
+  let current = msg;
+
+  while (current) {
+    const content = current.text || current.caption || "";
+    if (content) {
+      const role = current.from && current.from.is_bot ? "assistant" : "user";
+      chain.unshift({ role, content });
+    }
+
+    if (current.reply_to_message) {
+      current = current.reply_to_message;
+    } else {
+      break;
+    }
+  }
+
+  return chain;
+}
+
 // ── OpenRouter ──────────────────────────────────────────────────────
 
-function callModel(userMessage) {
+function callModel(conversationMessages) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({
       model: MODEL,
       messages: [
         { role: "system", content: systemPrompt },
-        { role: "user", content: userMessage },
+        ...conversationMessages,
       ],
     });
 
@@ -191,13 +236,6 @@ function callModel(userMessage) {
 
 function isAdmin(userId) {
   return ADMIN_IDS.includes(userId);
-}
-
-function escapeHtml(str) {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
 }
 
 console.log(
